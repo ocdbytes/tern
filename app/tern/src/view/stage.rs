@@ -22,13 +22,12 @@
 //! that is all but there by [`SPLIT_MS`] for a split or a close (the new
 //! pane slides in from the split's edge while its neighbor gives way),
 //! [`MOVE_MS`] for a move, swap or drop, and [`ZOOM_MS`] for zoom (the
-//! siblings pushed off the edges, clipped, never scaled). A pane that grows
-//! or only moves is laid out at its new place at once (its grid resizes
-//! once, as it sets off) and shown as a moving rectangle on `transform` and
-//! `clip-path` ([`stencil_kit::motion::glide`]); one that shrinks travels
-//! its box itself ([`travel`]). Its surface blocks follow the dock every
-//! frame, but the terminal keeps its old grid until it lands so the
-//! program reflows just once in either direction.
+//! siblings pushed off the edges, clipped, never scaled). Moving panes and
+//! growing shells are laid out at their destination and uncovered by
+//! [`stencil_kit::motion::glide`]. Shrinking panes and resizing full-screen
+//! terminals animate their layout boxes ([`travel`]). A shrinking shell
+//! reflows on landing; a full-screen program takes each visible size so it
+//! can redraw within the pane.
 //! Every sampled spring ends within half a pixel of rest, so the landing
 //! frame changes nothing. A new pane rides in pinned to its moving edge; a
 //! closed pane's last frame slides out toward the edge its neighbor takes
@@ -181,8 +180,8 @@ fn slide_spring() -> SpringParams {
 }
 
 /// A pane whose box itself travels ([`travel`]): the box lays out anew
-/// every frame, the grid at rest. Its rectangle (fractions of the
-/// stage) is `to` plus each of x, y, w, h's offset on `spring`.
+/// every frame, with full-screen grids fitted to it. Its rectangle in stage
+/// fractions is `to` plus the spring's offsets in x, y, width and height.
 #[derive(Clone, Copy, Debug)]
 struct Travel {
 	/// The animation moving its box.
@@ -416,8 +415,8 @@ impl Look {
 type Paths = Vec<(u64, Path)>;
 
 /// How one pane moves: from which rectangle to which (fractions of the
-/// stage), shown on `transform` and `clip-path` ([`glide`]) while its box
-/// stays laid out at `layout`, its content kept to the `pin` edges.
+/// stage). A glide crops and translates the box at `layout`, keeping content
+/// to the `pin` edges; a travel animates the layout box itself.
 #[derive(Clone, Copy, Debug)]
 struct Path {
 	/// Where it starts (where it shows, once a motion under way moves it).
@@ -429,8 +428,8 @@ struct Path {
 	/// The edges its content keeps to.
 	pin:    (Pin, Pin),
 	/// A pane that stays on the stage ([`Path::kept`]): it follows a `from`
-	/// taken from where it shows ([`present`]), and travels its own box
-	/// when it shrinks ([`Path::shrinks`]).
+	/// taken from where it shows ([`present`]), and can travel its layout
+	/// box when its size changes ([`Path::travels_box`]).
 	fit:    bool,
 	/// How fast it moved as it set off (x, y, w, h, fractions per second):
 	/// a motion under way's speed.
@@ -447,17 +446,22 @@ impl Path {
 
 	/// A pane already on the stage going from `from` to `to`, its content
 	/// riding its moving top-left corner (terminal text is anchored there).
-	/// One that grows or only moves is laid out at its new place at once
-	/// (its grid resizes once, as it sets off) and uncovered; one that
-	/// shrinks travels its own box ([`Path::shrinks`]).
+	/// Resizing full-screen terminals and shrinking panes animate their
+	/// boxes; the rest glide at their destination size.
 	const fn kept(from: Rect, to: Rect) -> Self {
 		Self { from, to, layout: to, pin: (Pin::Start, Pin::Start), fit: true, v: [0.0; 4] }
 	}
 
-	/// A pane that stays and gives up room along either axis: its box
-	/// travels ([`travel`]), its grid reflowing when it lands.
-	fn shrinks(&self) -> bool {
-		self.fit && (self.from.w > self.to.w + EDGE_EPS || self.from.h > self.to.h + EDGE_EPS)
+	/// Shrinking panes travel their boxes instead of clipping to the
+	/// destination. A growing full-screen terminal does too: its program
+	/// can draw at the far edge, outside a glide's clip.
+	fn travels_box(&self, full_screen: impl FnOnce() -> bool) -> bool {
+		if !self.fit {
+			return false;
+		}
+		let dw = self.to.w - self.from.w;
+		let dh = self.to.h - self.from.h;
+		dw < -EDGE_EPS || dh < -EDGE_EPS || ((dw > EDGE_EPS || dh > EDGE_EPS) && full_screen())
 	}
 }
 
@@ -2982,7 +2986,7 @@ fn sync(app: &mut Tern, change: Change) {
 		super::pip::unfloat(app, root, id);
 	}
 	let ms = if rearranged || !ghosts.is_empty() {
-		start_motion(app, &paths, &exits, &ghosts, pane_glide(kind_ms), flying, false);
+		start_motion(app, &paths, &exits, &ghosts, pane_glide(kind_ms), flying);
 		kind_ms
 	} else {
 		0.0
@@ -3070,8 +3074,8 @@ fn hand_off_focus(app: &mut Tern, now: Option<(u64, u64)>, rects: &[(u64, Rect)]
 /// come back the same way.
 ///
 /// A pane that stays keeps its content to its moving top-left corner
-/// (terminal text is anchored there), laid out to cover both its places
-/// ([`Path::kept`]): its grid never reflows on the way.
+/// (terminal text is anchored there), whether its box travels or glides
+/// ([`Path::kept`]).
 fn plan(
 	old: &[(u64, Rect)],
 	new: &[(u64, Rect)],
@@ -3171,9 +3175,8 @@ fn plan(
 /// Starts (or retargets) a rearrangement on `spring`: every pane on its
 /// [`Path`], the closed panes' `ghosts` sliding out and the dividers
 /// traveling with the panes after them, `flying` (the pane moved) over the
-/// rest; [`end_motion`] when the last lands. `room_change` lets full-screen
-/// programs follow the visible box even when it grows. Returns how long that
-/// takes (ms).
+/// rest; [`end_motion`] when the last lands. Returns how long that takes
+/// (ms).
 fn start_motion(
 	app: &mut Tern,
 	paths: &[(u64, Path)],
@@ -3181,7 +3184,6 @@ fn start_motion(
 	ghosts: &[(u64, NodeId)],
 	spring: Glide,
 	flying: Option<u64>,
-	room_change: bool,
 ) -> f64 {
 	// The stage's own box, as last laid out: a rearrangement doesn't change
 	// it, so the key's frame lays the panes out once, in its own pass,
@@ -3218,17 +3220,12 @@ fn start_motion(
 		let Some(root) = app.stage.pane_root(*id) else {
 			continue;
 		};
-		// A full-screen program can place all of its ink against the far
-		// edge. Giving it the final width while a glide still crops to the
-		// old width can hide the whole screen until the clip catches up.
-		let travels_box = p.shrinks()
-			|| (room_change
-				&& (p.from.w != p.to.w || p.from.h != p.to.h)
-				&& app
-					.session
-					.pane(*id)
-					.and_then(|pane| pane.term.as_ref())
-					.is_some_and(|term| term.screen().alt_screen()));
+		let travels_box = p.travels_box(|| {
+			app.session
+				.pane(*id)
+				.and_then(|pane| pane.term.as_ref())
+				.is_some_and(|term| term.screen().alt_screen())
+		});
 		// What moved it before goes (sampled already, [`present`]): a
 		// travel's box, a glide's transform and crop.
 		let before = app
@@ -3576,7 +3573,7 @@ pub fn resize_from(app: &mut Tern, was: gfx::Rect, ms: f64) {
 			Rect::from_origin_size(off + p.from.origin() * scale, p.from.size() * Size::from(scale));
 		*p = Path::kept(from, p.to);
 	}
-	start_motion(app, &paths, &[], &[], pane_glide(ms), None, true);
+	start_motion(app, &paths, &[], &[], pane_glide(ms), None);
 }
 
 /// The spring [`resize_from`] moves the panes on over `ms`, as stiffness
